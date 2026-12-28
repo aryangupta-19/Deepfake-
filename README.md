@@ -130,13 +130,28 @@ python evaluate_unseen_datasets.py /path/to/unseen_test_manifest.csv \
   --mode both --frames-per-video 8
 ```
 
-The evaluator compares the original Xception detector with TTA. It uniformly samples
-eight frames per video, averages valid frame-level Fake scores into one video score,
-and reports ROC-AUC and threshold-based metrics. TTA resets at the start of each
-video and adapts sequentially across that video's sampled frames without labels.
-Per-video CSVs and JSON summaries are written to `unseen-dataset-results/`.
-This is a reproducible video-level protocol, not an exact reproduction of published
-benchmark numbers; sampling, aggregation, and adaptation scope affect results.
+The evaluator compares **source** Xception (BatchNorm running statistics, no updates)
+with TTA. It reads all test videos, uniformly samples frames, preprocesses faces, then
+shuffles the dataset's frame list with `--seed` before batched inference. TTA resets
+once before each dataset and adapts continuously across batches; it does not reset
+between videos. The default batch size is 32. It reports frame- and video-level ROC-AUC,
+average precision, and accuracy; video scores are the mean of valid frame Fake
+probabilities. Frame and video CSVs plus a JSON summary are written separately for
+each dataset, mode, and post-processing setting in `unseen-dataset-results/`.
+
+Optional `--postproc` modes (`blur`, `resize`, `contrast`, `saturation`) apply an
+image-quality shift before face detection/alignment; `--level 1` through `5` selects
+severity. Example:
+
+```bash
+python evaluate_unseen_datasets.py /path/to/manifest.csv \
+  --mode both --frames-per-video 8 --batch-size 32 --seed 42 \
+  --postproc blur --level 3
+```
+
+These results follow the configured evaluation protocol and are not an exact
+reproduction of published benchmark numbers; sampling, post-processing, batch order,
+and adaptation can affect results.
 
 Check for overlap before calling a dataset “unseen”: FaceShifter is distributed as a
 FaceForensics extension, and the checkpoint was trained on FaceForensics++; establish

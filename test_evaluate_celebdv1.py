@@ -62,6 +62,7 @@ class CelebDFEvaluationTests(unittest.TestCase):
         self.assertEqual(metrics["accuracy_at_0.5"], 0.5)
         self.assertEqual(metrics["uncertain_rate_at_0.60"], 0.5)
         self.assertEqual(metrics["accuracy_when_not_uncertain"], 1.0)
+        self.assertEqual(metrics["average_precision"], 1.0)
 
     def test_frame_sampling_is_uniform_and_bounded(self):
         self.assertEqual(sample_frame_indices(10, 4), [0, 3, 6, 9])

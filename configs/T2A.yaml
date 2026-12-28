@@ -5,19 +5,20 @@ adapter_config:
   # adapter optim
   optimizer: Adam
   optimizer_config:
-    lr: 0.0001
+    lr: 1.0e-4
     beta1: 0.9
     beta2: 0.999
     weight_decay: 0.0
   l1_lambda: 0.0
   num_classes: 2
   entropy_fn: entropy
+  entropy_weighting: false
   e_margin: 0.0
-  filter_grad: false
-  cosine_strategy: cosine
+  filter_grad: true
   noise_type: bernoulli
   psi: 0.01
   gamma: 2.0
   alpha: 1.0
   beta: 1.0
+  use_batch_stats: true
 
