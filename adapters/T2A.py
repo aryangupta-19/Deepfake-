@@ -1,8 +1,10 @@
+from copy import deepcopy
+
 import torch
 import torch.nn as nn
 
 from adapters.base_adapter import BaseAdapter
-from losses import compute_noise_tolerant_negative_loss
+from losses import Entropy, compute_noise_tolerant_negative_loss
 from utils import compute_cosine_similarity
 
 
@@ -10,6 +12,14 @@ class T2AAdapter(BaseAdapter):
     def setup_adapter(self):
         self.steps = self.config.get("steps")
         self.episodic = self.config.get("episodic")
+        if self.config.get("entropy_fn") != "entropy":
+            raise NotImplementedError(
+                f"Entropy function {self.config.get('entropy_fn')} not implemented"
+            )
+        self.entropy_fn = Entropy()
+        self.e_margin = self.config["e_margin"]
+        self.filter_grad = self.config["filter_grad"]
+        self.cosine_strategy = self.config["cosine_strategy"]
         self.noise_type = self.config.get("noise_type")
         self.gamma = self.config.get("gamma")
         self.l1_lambda = self.config.get("l1_lambda")
@@ -23,8 +33,8 @@ class T2AAdapter(BaseAdapter):
         params = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = self.setup_optimizer(params)
         # Store states for reset
-        self.model_state = self.model.state_dict()
-        self.optimizer_state = self.optimizer.state_dict()
+        self.model_state = deepcopy(self.model.state_dict())
+        self.optimizer_state = deepcopy(self.optimizer.state_dict())
 
     def reset(self):
         """Reset model and optimizer to initial state"""

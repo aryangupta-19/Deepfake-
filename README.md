@@ -24,20 +24,123 @@ sh install.sh
 ## Usage
 
 ```python
+import torch
 from adapters import create_adapter
 import yaml
-config = yaml.load(open("configs/T2A.yaml", "r"), Loader=yaml.SafeLoader)
 
-# Create adapter instance
+config = yaml.safe_load(open("configs/T2A.yaml", "r"))
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+your_model = your_model.to(device)
+
 adapter = create_adapter(
     adaptation_method=config["adaptation_method"],
     model=your_model,
     device=device,
-    **config["config"]
+    **config["adapter_config"]
 )
 
 # Adapt and get predictions
 predictions = adapter.adapt_and_predict(data)
 ```
+
+This repository provides the adaptation adapters, not a detector or dataset. Supply a
+detector that accepts the preprocessed `data` dictionary and returns class logits as
+`{"cls": logits}`, along with its checkpoint and preprocessing pipeline.
+
+### Smoke test
+
+Run the included synthetic-data test to check that T2A adapts a tiny detector and
+returns finite predictions:
+
+```bash
+source .venv/bin/activate
+python smoke_test.py
+```
+
+This checks the adapter integration only; it does not measure deepfake detection
+accuracy.
+
+### Local image detector web app
+
+The app uses the official DeepfakeBench Xception checkpoint trained on
+FaceForensics++ and aligns the largest detected face before inference. DeepfakeBench
+code and checkpoint are licensed CC BY-NC 4.0 (**non-commercial use only**). YuNet
+face detection is MIT-licensed. Scores are estimates, not proof of authenticity.
+
+Install the web dependencies and fetch the matching benchmark source/checkpoint:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements-web.txt
+git clone --depth 1 --branch v1.0.1 --filter=blob:none --sparse https://github.com/SCLBD/DeepfakeBench.git .third_party/DeepfakeBench
+git -C .third_party/DeepfakeBench sparse-checkout set training/networks training/utils
+mkdir -p .models
+curl -L --fail -o .models/xception_best.pth https://github.com/SCLBD/DeepfakeBench/releases/download/v1.0.1/xception_best.pth
+python app.py
+```
+
+Open [http://127.0.0.1:7860](http://127.0.0.1:7860). T2A updates are retained across
+uploads, as in online test-time adaptation. Use **Reset adaptation** to restore the
+pretrained model weights and optimizer state. The app does not expose a public
+network interface. Scores below a 60% maximum are shown as **Uncertain**; this is a
+display cutoff, not a calibrated confidence guarantee. Stop it with `Ctrl+C`.
+
+### Evaluate on Celeb-DF and other unseen datasets
+
+The datasets are not included in this repository. Request access from the dataset
+owners, follow their terms, and use only their official held-out test split. Celeb-DF
+access is requested through the [dataset authors' form](https://forms.gle/2jYBby6y1FBU3u6q9).
+Google/Jigsaw DFD and the FaceShifter extension are available through the
+[FaceForensics dataset access process](https://github.com/ondyari/FaceForensics).
+DFDC Preview data is distributed through the
+[Kaggle Deepfake Detection Challenge](https://www.kaggle.com/c/deepfake-detection-challenge/data).
+UADFV and the other datasets must be obtained under their own author-provided terms.
+The detector checkpoint itself is CC BY-NC 4.0, so this setup is for non-commercial
+use unless separate permission is obtained.
+
+For Celeb-DF-v1, point at the extracted root containing
+`List_of_testing_videos.txt`, `Celeb-real/`, `YouTube-real/`, and `Celeb-synthesis/`:
+
+```bash
+source .venv/bin/activate
+python evaluate_unseen_datasets.py /path/to/Celeb-DF-v1 --mode both --frames-per-video 8
+```
+
+For the other datasets (or to evaluate several in one run), prepare a CSV manifest
+with one row per video and these columns:
+
+```csv
+dataset,split,video_path,label
+Celeb-DF-v1,test,/data/Celeb-DF-v1/Celeb-real/real_video.mp4,real
+Celeb-DF-v2,test,/data/Celeb-DF-v2/Celeb-synthesis/fake_video.mp4,fake
+DFD,test,/data/DFD/original/real_video.mp4,real
+DFDCP,test,/data/DFDCP/fake/fake_video.mp4,fake
+UADFV,test,/data/UADFV/real/real_video.mp4,real
+FaceShifter,test,/data/FaceShifter/fake/fake_video.mp4,fake
+```
+
+`label` is `real`/`fake` (or `0`/`1`); only rows with `split=test` are evaluated.
+Relative video paths are resolved relative to the manifest. Build this manifest from
+each dataset's official test list/metadata, not by mixing training videos into the
+test set. Here `DFD` means the Google/Jigsaw Deep Fake Detection Dataset, and
+`DFDCP` means DFDC Preview. Then run:
+
+```bash
+python evaluate_unseen_datasets.py /path/to/unseen_test_manifest.csv \
+  --mode both --frames-per-video 8
+```
+
+The evaluator compares the original Xception detector with TTA. It uniformly samples
+eight frames per video, averages valid frame-level Fake scores into one video score,
+and reports ROC-AUC and threshold-based metrics. TTA resets at the start of each
+video and adapts sequentially across that video's sampled frames without labels.
+Per-video CSVs and JSON summaries are written to `unseen-dataset-results/`.
+This is a reproducible video-level protocol, not an exact reproduction of published
+benchmark numbers; sampling, aggregation, and adaptation scope affect results.
+
+Check for overlap before calling a dataset “unseen”: FaceShifter is distributed as a
+FaceForensics extension, and the checkpoint was trained on FaceForensics++; establish
+whether those particular videos/manipulations were included in its training data.
+Celeb-DF-v1 and v2 should also be reported separately.
 
 

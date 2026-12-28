@@ -36,7 +36,7 @@ class NormalizedNegativeLoss(torch.nn.Module):
         self.gamma = gamma
         self.num_classes = num_classes
         self.p0 = p0
-        self.logmp = torch.tensor(self.p0).log()
+        self.logmp = torch.as_tensor(self.p0).detach().log()
         self.p0 = -((1 - self.p0) ** self.gamma) * self.logmp
 
     def forward(self, input, target):
@@ -52,7 +52,6 @@ class NormalizedNegativeLoss(torch.nn.Module):
         return loss.mean()
 
 
-@torch.jit.script
 def compute_noise_tolerant_negative_loss(
     x, noise_type: str = "uniform", gamma: float = 2.0, alpha: float = 1.0, beta: float = 1.0
 ):  # -> torch.Tensor:
@@ -61,7 +60,7 @@ def compute_noise_tolerant_negative_loss(
     pseudo_labels = x.argmax(dim=-1)  # shape: (batch_size,)
     if noise_type == "bernoulli":
         flip_probs = 1 - probs
-        flipped_labels = torch.bernoulli(flip_probs).long()
+        flipped_labels = torch.multinomial(flip_probs, 1).squeeze(1)
     elif noise_type == "uniform":
         flipped_labels = (pseudo_labels == 0).long()  # shape: (batch_size,)
     else:
