@@ -1,8 +1,20 @@
+import csv
+import sys
+import tempfile
+import threading
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
 import torch
 import yaml
+from PIL import Image
 from torch import nn
 
 from adapters import create_adapter
+from anchor import build_anchor_set, compute_reference, load_anchor
 from losses import compute_noise_tolerant_negative_loss, noisy_pseudo_labels
 
 
@@ -15,6 +27,17 @@ class TinyDetector(nn.Module):
     def forward(self, batch):
         features = self.normalization(batch["features"])
         return {"cls": self.classifier(features)}
+
+
+class TinyReferenceDetector(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.normalization = nn.BatchNorm1d(3)
+        self.classifier = nn.Linear(3, 2)
+
+    def forward(self, batch):
+        features = batch["image"].mean(dim=(2, 3))
+        return {"cls": self.classifier(self.normalization(features))}
 
 
 def check_noisy_label_flip_rate(device):
@@ -68,6 +91,133 @@ def check_gradient_masking(adapter, device):
     assert classifier.weight.grad.count_nonzero().item() == 0
 
 
+def check_anchor_workflow():
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        root = Path(temporary_directory)
+        manifest_path = root / "manifest.csv"
+        rows = []
+        colors = {
+            "real_a": (20, 70, 180),
+            "real_b": (45, 100, 210),
+            "fake_a": (180, 35, 40),
+            "fake_b": (210, 60, 55),
+            "test_only": (90, 90, 90),
+        }
+        for name, color in colors.items():
+            video_path = root / f"{name}.avi"
+            frame = np.full((32, 32, 3), color, dtype=np.uint8)
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"MJPG"),
+                2,
+                (32, 32),
+            )
+            assert writer.isOpened(), f"Could not create {video_path}"
+            writer.write(frame)
+            writer.write(np.clip(frame.astype(np.int16) + 10, 0, 255).astype(np.uint8))
+            writer.release()
+            if name.startswith("real"):
+                split, label = ("train" if name.endswith("a") else "val"), "real"
+                dataset = "FF++"
+            elif name.startswith("fake"):
+                split, label = ("train" if name.endswith("a") else "val"), "fake"
+                dataset = "FF++"
+            else:
+                split, label, dataset = "test", "real", "DFDCP"
+            rows.append(
+                {
+                    "dataset": dataset,
+                    "split": split,
+                    "video_path": str(video_path),
+                    "label": label,
+                }
+            )
+
+        with manifest_path.open("w", newline="", encoding="utf-8") as manifest_file:
+            writer = csv.DictWriter(
+                manifest_file,
+                fieldnames=("dataset", "split", "video_path", "label"),
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+
+        def fake_preprocess_face(image):
+            array = np.asarray(image.resize((4, 4)), dtype=np.float32) / 255.0
+            return torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
+
+        fake_app = types.SimpleNamespace(
+            Image=Image,
+            INFERENCE_LOCK=threading.Lock(),
+            preprocess_face=fake_preprocess_face,
+        )
+        with patch.dict(sys.modules, {"app": fake_app}):
+            first = build_anchor_set(
+                manifest_path, n_per_class=2, seed=17, postproc_mix=0.5
+            )
+            second = build_anchor_set(
+                manifest_path, n_per_class=2, seed=17, postproc_mix=0.5
+            )
+            overlap_manifest = root / "overlap_manifest.csv"
+            with overlap_manifest.open(
+                "w", newline="", encoding="utf-8"
+            ) as manifest_file:
+                writer = csv.DictWriter(
+                    manifest_file,
+                    fieldnames=("dataset", "split", "video_path", "label"),
+                )
+                writer.writeheader()
+                writer.writerows(
+                    rows
+                    + [
+                        {
+                            "dataset": "Celeb-DF-v1",
+                            "split": "test",
+                            "video_path": rows[0]["video_path"],
+                            "label": "real",
+                        }
+                    ]
+                )
+            try:
+                build_anchor_set(
+                    overlap_manifest,
+                    n_per_class=2,
+                    seed=17,
+                    postproc_mix=0,
+                )
+            except ValueError as error:
+                assert "overlap a test split" in str(error)
+            else:
+                raise AssertionError("Anchor/test video overlap was not rejected.")
+
+        assert first["images"].shape == (4, 3, 4, 4)
+        assert torch.equal(
+            torch.bincount(first["labels"], minlength=2), torch.tensor([2, 2])
+        )
+        assert torch.equal(first["images"], second["images"])
+        assert torch.equal(first["labels"], second["labels"])
+
+        anchor_path = root / "anchor.pt"
+        torch.save(first, anchor_path)
+        loaded_once = load_anchor(anchor_path, torch.device("cpu"))
+        loaded_twice = load_anchor(anchor_path, torch.device("cpu"))
+        assert torch.equal(loaded_once["images"], loaded_twice["images"])
+        assert torch.equal(loaded_once["labels"], loaded_twice["labels"])
+
+        torch.manual_seed(2026)
+        model = TinyReferenceDetector()
+        reference_once = compute_reference(model, loaded_once)
+        reference_twice = compute_reference(model, loaded_once)
+        assert reference_once["auc"] == reference_twice["auc"]
+        assert torch.equal(reference_once["logits"], reference_twice["logits"])
+        assert torch.equal(reference_once["probs"], reference_twice["probs"])
+        assert torch.equal(
+            reference_once["predicted_labels"],
+            reference_twice["predicted_labels"],
+        )
+        assert model.normalization.training is False
+        assert model.normalization.track_running_stats is True
+
+
 def main():
     with open("configs/T2A.yaml") as config_file:
         config = yaml.safe_load(config_file)
@@ -118,10 +268,15 @@ def main():
         for first, second in zip(first_update_params, second_update_params)
     )
 
+    check_anchor_workflow()
+
     print(f"Smoke test passed on {device}.")
     print(f"Logits shape: {tuple(predictions['cls'].shape)}")
     print(f"Probability shape: {tuple(predictions['prob'].shape)}")
-    print("Noisy-label, loss stability, gradient masking, BN, and stream tests passed.")
+    print(
+        "Noisy-label, loss stability, gradient masking, BN, stream, and anchor "
+        "tests passed."
+    )
 
 
 if __name__ == "__main__":
