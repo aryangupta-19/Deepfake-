@@ -15,6 +15,7 @@ from torch import nn
 
 from adapters import create_adapter
 from anchor import build_anchor_set, compute_reference, load_anchor
+from anchor_signals import compute_signals, grad_cosine
 from losses import compute_noise_tolerant_negative_loss, noisy_pseudo_labels
 
 
@@ -218,6 +219,77 @@ def check_anchor_workflow():
         assert model.normalization.track_running_stats is True
 
 
+def check_anchor_signals():
+    images = torch.zeros(4, 3, 2, 2)
+    images[:, 0] = torch.tensor([0.8, 0.9, 0.1, 0.2]).view(4, 1, 1)
+    anchor = {"images": images, "labels": torch.tensor([0, 0, 1, 1])}
+    model = TinyReferenceDetector()
+    features = images.mean(dim=(2, 3))
+    with torch.no_grad():
+        model.normalization.running_mean.copy_(features.mean(dim=0))
+        model.normalization.running_var.copy_(features.var(dim=0, unbiased=False))
+        model.normalization.weight.fill_(1)
+        model.normalization.bias.zero_()
+        model.classifier.weight.zero_()
+        model.classifier.weight[0, 0] = 1
+        model.classifier.weight[1, 0] = -1
+        model.classifier.bias.zero_()
+
+    reference = compute_reference(model, anchor)
+    model.train()
+    initial_state = {
+        key: value.detach().clone() for key, value in model.state_dict().items()
+    }
+    initial_modes = [module.training for module in model.modules()]
+    signals = compute_signals(model, anchor, reference, bn_mode="batch")
+    assert abs(signals["auc_drop"]) < 1e-6, signals
+    assert signals["kl_drift"] < 1e-6, signals
+    assert signals["flip_rate"] == 0, signals
+    assert signals["fake_share_shift"] == 0, signals
+    assert all(
+        torch.equal(initial_state[key], value)
+        for key, value in model.state_dict().items()
+    )
+    assert [module.training for module in model.modules()] == initial_modes
+    assert model.normalization.track_running_stats is True
+
+    with torch.no_grad():
+        model.classifier.weight.neg_()
+        model.classifier.bias.neg_()
+    corrupted = compute_signals(model, anchor, reference, bn_mode="batch")
+    assert corrupted["auc_drop"] > 0.5, corrupted
+    assert corrupted["kl_drift"] > 0.1, corrupted
+    assert corrupted["flip_rate"] > 0.5, corrupted
+
+    with open("configs/T2A.yaml") as config_file:
+        config = yaml.safe_load(config_file)
+    adapter_model = TinyReferenceDetector()
+    adapter = create_adapter(
+        model=adapter_model,
+        adaptation_method=config["adaptation_method"],
+        device=torch.device("cpu"),
+        **config["adapter_config"],
+    )
+    test_batch = {"image": torch.rand(4, 3, 2, 2)}
+    test_logits = adapter.model(test_batch)["cls"]
+    loss_B = adapter.noise_tolerant_negative_loss(
+        test_logits
+    ) + adapter.entropy_minimization(test_logits)
+    for param in adapter.model.parameters():
+        param.grad = torch.full_like(param, 0.37)
+    initial_grads = [
+        param.grad.detach().clone() for param in adapter.model.parameters()
+    ]
+    with torch.no_grad():
+        similarity = grad_cosine(adapter, loss_B, anchor)
+    assert torch.isfinite(torch.tensor(similarity))
+    assert -1 <= similarity <= 1
+    assert all(
+        torch.equal(param.grad, initial)
+        for param, initial in zip(adapter.model.parameters(), initial_grads)
+    )
+
+
 def main():
     with open("configs/T2A.yaml") as config_file:
         config = yaml.safe_load(config_file)
@@ -269,13 +341,14 @@ def main():
     )
 
     check_anchor_workflow()
+    check_anchor_signals()
 
     print(f"Smoke test passed on {device}.")
     print(f"Logits shape: {tuple(predictions['cls'].shape)}")
     print(f"Probability shape: {tuple(predictions['prob'].shape)}")
     print(
-        "Noisy-label, loss stability, gradient masking, BN, stream, and anchor "
-        "tests passed."
+        "Noisy-label, loss stability, gradient masking, BN, stream, anchor, and "
+        "anchor-signal tests passed."
     )
 
 
